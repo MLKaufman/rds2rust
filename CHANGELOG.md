@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Round-trip fidelity. A read-then-write round trip of real Seurat v5 and
+SingleCellExperiment objects now loads in R as `identical()` to the input
+(and SingleCellExperiment files come back byte-identical); before, S4 objects
+gained bogus slots and `validObject()` failed.
+
+### Fixed
+
+- **Bogus S4 slots.** The parser kept a stash of every attribute set that
+  carried a class (a factor's `levels`, a data.frame's `names` and
+  `row.names`, ...) and merged it into each later S4 object that had no
+  top-level `package` attribute, which is every S4 object R writes. Seurat
+  `JackStrawData` and `Assay5` objects, for example, gained `levels`,
+  `names`, `row.names`, `dim` and `dimnames` slots. The stash is removed.
+- **Writer reference indices.** The writer's REFSXP indices could drift from
+  the ones R's reader assigns, so a later back-reference named the wrong
+  symbol (an attribute `class` read back as `sqrt`). It now allocates an
+  index exactly where it writes a SYMSXP, ENVSXP, NAMESPACESXP or
+  PACKAGESXP, in one table: symbols deduplicated by name, namespaces and
+  package environments by name, environments by their `Shared` identity.
+  Previously, a repeated `Shared` symbol or namespace burned an index;
+  environments with attributes took none; and plain environments and
+  namespaces were deduplicated by the address of a temporary copy, which
+  could resolve to an unrelated object. A cyclic `Shared` environment is now
+  written as a back-reference rather than cut to NULL.
+- **Environment attributes.** The parser read an environment's attributes
+  (e.g. the class of an R6 object) and dropped them; they are now kept and
+  written back. ENVSXP is written as R writes it, without the OBJECT bit.
+
+### Behavior changes for downstream consumers
+
+- An environment with attributes now parses as `RObject::WithAttributes`
+  wrapping the `RObject::Environment`, instead of a bare `Environment`.
+- `write_rds` keeps attributes in the order the object holds them (the order
+  they were read in) instead of sorting them; S4 objects are written with
+  their slots first and `class` last, and data frames as `names`, `class`,
+  `row.names`, the layouts R's `new()` and `data.frame()` produce.
+
 ## [0.3.1] - 2026-11-14
 
 Correctness release. Fixes reads that silently lost or misread everything

@@ -228,7 +228,6 @@ struct ParserContext {
     in_bytecode_context: bool,
 
     // Parse state (previously thread-local)
-    pending_class_attrs: Option<Attributes>,
     parsing_attributes: bool,
     parsing_closure_body: bool,
     parsing_s4_tag: bool,
@@ -253,7 +252,6 @@ struct ParserContext {
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone)]
 struct ParserContextSnapshot {
-    pending_class_attrs: Option<Attributes>,
     parsing_attributes: bool,
     parsing_closure_body: bool,
     parsing_s4_tag: bool,
@@ -292,7 +290,6 @@ impl ParserContext {
             s4_slot_policy: config.s4_slot_policy,
             in_bytecode_context: false,
             // Initialize parse state to clean values
-            pending_class_attrs: None,
             parsing_attributes: false,
             parsing_closure_body: false,
             parsing_s4_tag: false,
@@ -310,7 +307,6 @@ impl ParserContext {
     #[cfg(target_arch = "wasm32")]
     fn snapshot(&self) -> ParserContextSnapshot {
         ParserContextSnapshot {
-            pending_class_attrs: self.pending_class_attrs.clone(),
             parsing_attributes: self.parsing_attributes,
             parsing_closure_body: self.parsing_closure_body,
             parsing_s4_tag: self.parsing_s4_tag,
@@ -328,7 +324,6 @@ impl ParserContext {
 
     #[cfg(target_arch = "wasm32")]
     fn restore(&mut self, snapshot: ParserContextSnapshot) {
-        self.pending_class_attrs = snapshot.pending_class_attrs;
         self.parsing_attributes = snapshot.parsing_attributes;
         self.parsing_closure_body = snapshot.parsing_closure_body;
         self.parsing_s4_tag = snapshot.parsing_s4_tag;
@@ -1993,8 +1988,7 @@ where
             )))
             .await
             .map_err(StreamingError::Parse)?;
-            attrs = parse_attributes(RObject::Pairlist(pairlist), ctx)
-                .map_err(StreamingError::Parse)?;
+            attrs = parse_attributes(RObject::Pairlist(pairlist)).map_err(StreamingError::Parse)?;
             ctx.parsing_s4_tag = prev;
             ctx.parsing_pairlist_root = prev_pairlist_root;
         }
@@ -2042,7 +2036,7 @@ where
                 }
                 web_sys::console::debug_1(&JsValue::from_str(&msg));
             }
-            let extra = parse_attributes(attr_obj, ctx).map_err(StreamingError::Parse)?;
+            let extra = parse_attributes(attr_obj).map_err(StreamingError::Parse)?;
             for (k, v) in extra.attrs.into_iter() {
                 if !attrs.attrs.iter().any(|(ek, _)| ek == &k) {
                     attrs.insert(k, *v);
@@ -2371,7 +2365,7 @@ where
         .await
         .map_err(StreamingError::Parse)?;
         ctx.parsing_attributes = prev;
-        let attrs = parse_attributes(attr_obj, ctx).map_err(StreamingError::Parse)?;
+        let attrs = parse_attributes(attr_obj).map_err(StreamingError::Parse)?;
         if emit {
             visitor
                 .on_attributes(path, &attrs)
@@ -2579,7 +2573,7 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
             dedup_table,
         )))
         .await?;
-        Some(parse_attributes(attr_obj, ctx)?)
+        Some(parse_attributes(attr_obj)?)
     } else {
         None
     };
@@ -2612,7 +2606,7 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
 
         let native_obj = convert_altrep_to_native(ctx, class_info, state)?;
         let final_obj = if !matches!(attributes_obj, RObject::Null) {
-            let attrs = parse_attributes(attributes_obj, ctx)?;
+            let attrs = parse_attributes(attributes_obj)?;
             if !attrs.is_empty() {
                 RObject::WithAttributes {
                     object: Box::new(native_obj),
@@ -3100,7 +3094,7 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
                 dedup_table,
             )))
             .await?;
-            let _attributes = std::pin::Pin::from(Box::new(parse_object_sequential_value_async(
+            let attributes = std::pin::Pin::from(Box::new(parse_object_sequential_value_async(
                 ctx,
                 cursor,
                 ref_table,
@@ -3108,11 +3102,14 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
                 dedup_table,
             )))
             .await?;
-            RObject::Environment {
-                enclosing: Box::new(enclosing),
-                frame: Box::new(frame),
-                hashtab: Box::new(hashtab),
-            }
+            environment_with_attributes(
+                RObject::Environment {
+                    enclosing: Box::new(enclosing),
+                    frame: Box::new(frame),
+                    hashtab: Box::new(hashtab),
+                },
+                attributes,
+            )?
         }
         CLOSXP => {
             // Mirrors parse_closure: environment, formals, then body.
@@ -3239,7 +3236,7 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
         .await?;
         ctx.parsing_s4_tag = prev;
         ctx.parsing_pairlist_root = prev_pairlist_root;
-        parse_attributes(RObject::Pairlist(pairlist), ctx)?
+        parse_attributes(RObject::Pairlist(pairlist))?
     } else if let Some(attrs) = early_attributes {
         attrs
     } else if has_attr {
@@ -3285,7 +3282,7 @@ async fn parse_object_sequential_value_async_inner<C: AsyncCursor>(
             ctx.parsing_s4_tag = prev;
             ctx.parsing_pairlist_root = prev_pairlist_root;
         }
-        parse_attributes(attr_obj, ctx)?
+        parse_attributes(attr_obj)?
     } else {
         Attributes::new()
     };
@@ -4068,7 +4065,7 @@ async fn skip_object_sequential_value_async_inner<C: AsyncCursor>(
             dedup_table,
         )))
         .await?;
-        Some(parse_attributes(attr_obj, ctx)?)
+        Some(parse_attributes(attr_obj)?)
     } else {
         None
     };
@@ -4101,7 +4098,7 @@ async fn skip_object_sequential_value_async_inner<C: AsyncCursor>(
 
         let native_obj = convert_altrep_to_native(ctx, class_info, state)?;
         let final_obj = if !matches!(attributes_obj, RObject::Null) {
-            let attrs = parse_attributes(attributes_obj, ctx)?;
+            let attrs = parse_attributes(attributes_obj)?;
             if !attrs.is_empty() {
                 RObject::WithAttributes {
                     object: Box::new(native_obj),
@@ -4668,7 +4665,7 @@ async fn skip_object_sequential_value_async_inner<C: AsyncCursor>(
         .await?;
         ctx.parsing_s4_tag = prev;
         ctx.parsing_pairlist_root = prev_pairlist_root;
-        parse_attributes(RObject::Pairlist(pairlist), ctx)?
+        parse_attributes(RObject::Pairlist(pairlist))?
     } else if let Some(attrs) = early_attributes {
         attrs
     } else if has_attr {
@@ -4701,7 +4698,7 @@ async fn skip_object_sequential_value_async_inner<C: AsyncCursor>(
             ctx.parsing_s4_tag = prev;
             ctx.parsing_pairlist_root = prev_pairlist_root;
         }
-        parse_attributes(attr_obj, ctx)?
+        parse_attributes(attr_obj)?
     } else {
         Attributes::new()
     };
@@ -5234,7 +5231,7 @@ fn parse_object_inner(
         ctx.parsing_attributes = true;
         let obj = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
         ctx.parsing_attributes = prev;
-        Some(parse_attributes(obj, ctx)?)
+        Some(parse_attributes(obj)?)
     } else if sexp_type == S4SXP && has_tag {
         // S4 objects with HAS_TAG_BIT store their attributes in the TAG
         // The TAG is a pairlist where each element has a tag (slot name) and value (slot data).
@@ -5245,9 +5242,9 @@ fn parse_object_inner(
         let pairlist = parse_pairlist(ctx, cursor, true, ref_table, symbol_table, dedup_table)?;
 
         let attrs = if let RObject::Pairlist(list) = pairlist {
-            parse_attributes(RObject::Pairlist(list), ctx)?
+            parse_attributes(RObject::Pairlist(list))?
         } else {
-            parse_attributes(pairlist, ctx)?
+            parse_attributes(pairlist)?
         };
         ctx.parsing_s4_tag = false;
         Some(attrs)
@@ -5370,7 +5367,7 @@ fn parse_object_inner(
 
             // Parse and apply attributes if present
             let final_obj = if !matches!(attributes_obj, RObject::Null) {
-                let attrs = parse_attributes(attributes_obj, ctx)?;
+                let attrs = parse_attributes(attributes_obj)?;
                 if !attrs.is_empty() {
                     RObject::WithAttributes {
                         object: Box::new(native_obj),
@@ -5563,7 +5560,7 @@ fn parse_object_inner(
             }
         }
 
-        parse_attributes(attr_value, ctx)?
+        parse_attributes(attr_value)?
     } else {
         Attributes::new()
     };
@@ -5571,19 +5568,7 @@ fn parse_object_inner(
     // Apply attributes if non-empty
     // S4 objects can have attributes via HAS_ATTR_BIT or via HAS_TAG_BIT (early_attributes)
     if sexp_type == S4SXP && !attributes.is_empty() {
-        let mut attributes = attributes;
-        // If the S4 attributes are missing class (or other trailing attrs),
-        // try to merge any recently parsed attribute set that carried a class
-        // or package information.
-        if let Some(extra) = ctx.pending_class_attrs.take() {
-            if attributes.get("class").is_none() || attributes.get("package").is_none() {
-                for (k, v) in extra.attrs.into_iter() {
-                    if !attributes.attrs.iter().any(|(ek, _)| ek == &k) {
-                        attributes.insert(k, *v);
-                    }
-                }
-            }
-        }
+        let attributes = attributes;
 
         if std::env::var("RDS_DEBUG_S4_ATTRS").is_ok() {
             let keys: Vec<_> = attributes
@@ -5598,21 +5583,7 @@ fn parse_object_inner(
     } else if has_attr && !attributes.is_empty() {
         // Check if this is an S4 object (S4SXP type) - shouldn't happen here now
         if sexp_type == S4SXP {
-            let mut attributes = attributes;
-            // If the S4 attributes are missing class (or other trailing attrs),
-            // try to merge any recently parsed attribute set that carried a class.
-            if attributes.get("class").is_none() {
-                if let Some(extra) = ctx.pending_class_attrs.take() {
-                    for (k, v) in extra.attrs.into_iter() {
-                        if !attributes.attrs.iter().any(|(ek, _)| ek == &k) {
-                            attributes.insert(k, *v);
-                        }
-                    }
-                }
-            } else {
-                // Clear pending if we already have class to avoid leaking across objects.
-                ctx.pending_class_attrs.take();
-            }
+            let attributes = attributes;
 
             if std::env::var("RDS_DEBUG_S4_ATTRS").is_ok() {
                 let keys: Vec<_> = attributes
@@ -6100,14 +6071,14 @@ fn parse_object_streaming_inner<V: RdsVisitor>(
         ctx.parsing_attributes = true;
         let obj = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
         ctx.parsing_attributes = prev;
-        Some(parse_attributes(obj, ctx)?)
+        Some(parse_attributes(obj)?)
     } else if sexp_type == S4SXP && has_tag {
         ctx.parsing_s4_tag = true;
         let pairlist = parse_pairlist(ctx, cursor, true, ref_table, symbol_table, dedup_table)?;
         let attrs = if let RObject::Pairlist(list) = pairlist {
-            parse_attributes(RObject::Pairlist(list), ctx)?
+            parse_attributes(RObject::Pairlist(list))?
         } else {
-            parse_attributes(pairlist, ctx)?
+            parse_attributes(pairlist)?
         };
         ctx.parsing_s4_tag = false;
         Some(attrs)
@@ -6420,7 +6391,7 @@ fn parse_object_streaming_inner<V: RdsVisitor>(
         ctx.parsing_attributes = true;
         let attr_obj = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
         ctx.parsing_attributes = prev;
-        let attrs = parse_attributes(attr_obj, ctx)?;
+        let attrs = parse_attributes(attr_obj)?;
         if emit {
             visitor
                 .on_attributes(path, &attrs)
@@ -8160,7 +8131,7 @@ fn parse_altrep_streaming<V: RdsVisitor>(
     ctx.parsing_attributes = true;
     let attr_obj = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
     ctx.parsing_attributes = prev;
-    let attrs = parse_attributes(attr_obj, ctx)?;
+    let attrs = parse_attributes(attr_obj)?;
     if emit {
         if let Some((kind, len)) = estimate_altrep_metadata(&class_info, &state)
             .or_else(|| estimate_compact_seq_fallback(&state))
@@ -9144,7 +9115,7 @@ fn parse_bc_lang_struct(
     };
 
     if let Some(attr) = attr_obj {
-        let attrs = parse_attributes(attr, ctx)?;
+        let attrs = parse_attributes(attr)?;
         if !attrs.is_empty() {
             base = RObject::WithAttributes {
                 object: Box::new(base),
@@ -9266,16 +9237,33 @@ fn parse_environment(
     let frame = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
     // Parse hashtab (can be NULL or a VECSXP)
     let hashtab = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
-    // Parse attributes (serialized even when NULL)
-    let _attrs = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
+    // Parse attributes. R writes them inline, even when NULL, and never sets
+    // HAS_ATTR on an ENVSXP, so this is the only place they can be read.
+    let attrs = parse_object(ctx, cursor, ref_table, symbol_table, dedup_table)?;
 
-    // Note: attributes are NOT parsed here - they're handled by the HAS_ATTR flag
-    // in parse_object
+    environment_with_attributes(
+        RObject::Environment {
+            enclosing: Box::new(enclosing),
+            frame: Box::new(frame),
+            hashtab: Box::new(hashtab),
+        },
+        attrs,
+    )
+}
 
-    Ok(RObject::Environment {
-        enclosing: Box::new(enclosing),
-        frame: Box::new(frame),
-        hashtab: Box::new(hashtab),
+/// Attach an environment's inline attributes (e.g. the class of an R6 or
+/// reference-class object), so they survive a read-then-write round trip.
+fn environment_with_attributes(env: RObject, attrs: RObject) -> Result<RObject> {
+    if matches!(attrs, RObject::Null) {
+        return Ok(env);
+    }
+    let attributes = parse_attributes(attrs)?;
+    if attributes.is_empty() {
+        return Ok(env);
+    }
+    Ok(RObject::WithAttributes {
+        object: Box::new(env),
+        attributes,
     })
 }
 
@@ -10251,7 +10239,7 @@ fn parse_charsxp_content(
 
 /// Parse attributes from a pairlist object.
 /// Attributes are stored as pairlists where TAG = attribute name, CAR = attribute value.
-fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attributes> {
+fn parse_attributes(attr_obj: RObject) -> Result<Attributes> {
     // INSTRUMENTATION: Log BEFORE unwrapping Shared to see what we receive
     if std::env::var("RDS_DEBUG_ATTR_UNWRAP").is_ok() {
         thread_local! {
@@ -10290,22 +10278,6 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
     let attr_obj = attr_obj.into_concrete();
     let mut attrs = Attributes::new();
 
-    fn store_attrs_for_class(attrs: &Attributes, ctx: &mut ParserContext) {
-        if attrs.get("class").is_some() || attrs.get("package").is_some() {
-            if let Some(existing) = ctx.pending_class_attrs.take() {
-                let mut merged = existing;
-                for (k, v) in attrs.iter() {
-                    if !merged.attrs.iter().any(|(ek, _)| ek == k) {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                }
-                ctx.pending_class_attrs = Some(merged);
-            } else {
-                ctx.pending_class_attrs = Some(attrs.clone());
-            }
-        }
-    }
-
     if debug_enabled() {
         debug_log!(
             "[PARSE_ATTRS] Received attr_obj type: {:?}",
@@ -10318,7 +10290,6 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
     match attr_obj {
         RObject::Null => {
             // No attributes
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::Pairlist(elements) => {
@@ -10398,14 +10369,12 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
                     // Otherwise, skip elements without tags that we can't identify
                 }
             }
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::List(_elements) => {
             // Regular list (VECSXP) - names should be stored as a "names" attribute
             // This case shouldn't happen for attributes themselves, but handle it gracefully
             // Just return empty attributes
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::WithAttributes {
@@ -10424,7 +10393,6 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
                             }
                             attrs.insert(name.clone(), list[idx].clone());
                         }
-                        store_attrs_for_class(&attrs, ctx);
                         return Ok(attrs);
                     }
                 }
@@ -10433,20 +10401,17 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
             // When we receive a WithAttributes as an attributes object,
             // we should return its attributes field directly, not transform it.
             // The inner_attrs already contains the parsed attributes (like "names", "row.names", etc.)
-            store_attrs_for_class(&inner_attrs, ctx);
             Ok(inner_attrs.clone())
         }
         RObject::Integer(vec) if vec.len() == 1 => {
             // Single integer might be a reference index or special marker
             // In some cases, R uses compact formats for attributes
             // For now, treat as no attributes
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::Real(vec) if vec.len() == 3 => {
             // This might be ALTREP state being passed as attributes
             // This shouldn't happen, but handle it gracefully
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::Character(_names) => {
@@ -10454,13 +10419,11 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
             // This can happen with certain R objects where attributes are stored
             // in a special compact format. For now, treat as no attributes.
             // In the future, we may need to look up values elsewhere.
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         RObject::S3Object(s3) => {
             // S3 object used as attributes container
             // Extract the attributes from the S3 object
-            store_attrs_for_class(&s3.attributes, ctx);
             Ok(s3.attributes.clone())
         }
         RObject::S4Object(s4) => {
@@ -10476,14 +10439,12 @@ fn parse_attributes(attr_obj: RObject, ctx: &mut ParserContext) -> Result<Attrib
             for (slot_name, slot_value) in &s4.slots {
                 attrs.insert(slot_name.clone(), slot_value.clone());
             }
-            store_attrs_for_class(&attrs, ctx);
             Ok(attrs)
         }
         _ => {
             // Unexpected attribute structure - this can happen with certain R serialization patterns
             // For example, when attributes are encoded using alternate representations
             // Return empty attributes with a warning rather than failing
-            store_attrs_for_class(&attrs, ctx);
             Ok(Attributes::new())
         }
     }
