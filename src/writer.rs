@@ -10,7 +10,6 @@ use indexmap::IndexMap;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
-use std::mem;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{fs, fs::File, io::BufWriter, path::Path};
@@ -103,39 +102,54 @@ impl Drop for WriteStackGuard {
     }
 }
 
-/// Reference table for tracking objects during serialization.
-/// R's serialization uses reference tracking to avoid duplicating shared objects.
-/// When the same object appears multiple times, the first occurrence is written normally,
-/// and subsequent occurrences are written as REFSXP with an index pointing to the first.
+/// Reference table mirroring the one R's reader builds.
+///
+/// R's unserializer appends an entry to a single reference table for every
+/// SYMSXP, ENVSXP, NAMESPACESXP, PACKAGESXP, PERSISTSXP, EXTPTRSXP and
+/// WEAKREFSXP it reads, in stream order, and a REFSXP names an entry by its
+/// 1-based position. To stay in step, the writer allocates an index at
+/// exactly the point it emits one of those items (`allocate`), and nowhere
+/// else. The maps below only decide whether a repeat can be emitted as a
+/// REFSXP instead:
+/// - symbols are interned in R, so they are deduplicated by name;
+/// - namespaces and package environments by their name vector;
+/// - environments by the identity of their `Shared` wrapper, the only
+///   identity the parser preserves. A plain (non-`Shared`) environment is
+///   always written in full.
 struct RefTable {
-    /// Next reference index to assign for objects
+    /// Index the next referenceable item will receive.
     next_index: u32,
-    /// Next symbol index to assign (separate from object index space)
-    next_symbol_index: u32,
-    /// Map from namespace name to reference index
+    /// Namespace / package environment key -> reference index.
     namespace_refs: HashMap<String, u32>,
-    /// Map from symbol name to symbol index
-    symbol_refs: HashMap<String, u32>,
-    /// Map from object identity (pointer) to reference index for Shared handling
-    object_refs: HashMap<usize, u32>,
+    /// Symbol name -> reference index.
+    symbol_refs: HashMap<Arc<str>, u32>,
+    /// `Shared` environment (Arc pointer) -> reference index.
+    env_refs: HashMap<usize, u32>,
 }
 
 impl RefTable {
     fn new() -> Self {
         RefTable {
-            next_index: 1,        // R uses 1-based indexing for references
-            next_symbol_index: 1, // Symbols have separate 1-based indexing
+            next_index: 1, // R uses 1-based reference indices
             namespace_refs: HashMap::new(),
             symbol_refs: HashMap::new(),
-            object_refs: HashMap::new(),
+            env_refs: HashMap::new(),
         }
     }
 
-    /// Check if a namespace has been written before, returning its reference index if so.
-    /// Otherwise, return None (caller decides whether/how to allocate).
-    fn check_namespace(&mut self, kind: &str, names: &[Arc<str>]) -> Option<u32> {
-        let key = Self::namespace_key(kind, names);
-        self.namespace_refs.get(&key).copied()
+    /// Allocate the index R's reader assigns to the referenceable item about
+    /// to be written.
+    fn allocate(&mut self) -> u32 {
+        let idx = self.next_index;
+        self.next_index += 1;
+        idx
+    }
+
+    /// Index of a namespace / package environment written earlier, if any.
+    fn check_namespace(&self, kind: &str, names: &[Arc<str>]) -> Option<u32> {
+        self.namespace_refs
+            .get(&Self::namespace_key(kind, names))
+            .copied()
     }
 
     /// Dedup key for namespace-like objects; `kind` keeps namespaces and
@@ -148,260 +162,60 @@ impl RefTable {
             .join("::");
         format!("{}::{}", kind, joined)
     }
-
-    /// Check if a symbol has been written before, returning its symbol index if so.
-    /// Otherwise, register it and return None.
-    /// Note: Symbols use a separate index space from objects.
-    fn check_symbol(&mut self, name: &str) -> Option<u32> {
-        if let Some(&symbol_idx) = self.symbol_refs.get(name) {
-            Some(symbol_idx)
-        } else {
-            let idx = self.next_symbol_index;
-            self.next_symbol_index += 1;
-            self.symbol_refs.insert(name.to_string(), idx);
-            None
-        }
-    }
-
-    /// Check if an object pointer has been written before.
-    fn check_object_ptr(&self, ptr: usize) -> Option<u32> {
-        self.object_refs.get(&ptr).cloned()
-    }
-
-    /// Register an object pointer and return its reference index.
-    fn register_object_ptr(&mut self, ptr: usize) -> u32 {
-        if let Some(&idx) = self.object_refs.get(&ptr) {
-            return idx;
-        }
-        let idx = self.next_index;
-        self.next_index += 1;
-        self.object_refs.insert(ptr, idx);
-        idx
-    }
 }
 
 /// Shared object context for tracking identity across unwrapping.
 #[derive(Copy, Clone, Debug)]
 struct SharedInfo {
+    #[allow(dead_code)]
     arc_ptr: usize, // Arc::as_ptr() value for identity tracking
 }
 
-/// Context for symbol writing - determines which index space to use for REFSXP
+/// Where a symbol is being written. Only used for debug logging: R uses the
+/// same reference table for symbols in every position.
 #[derive(Copy, Clone, Debug)]
 enum SymbolContext {
-    Tag,                // TAG position (formals, attributes) - use symbol REFSXP
-    NonTag,             // General non-TAG position - use object REFSXP
-    NonTagPreferSymbol, // Language/closure symbol positions - use symbol REFSXP
+    Tag,
+    NonTag,
+    NonTagPreferSymbol,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-struct SymbolIndices {
-    obj_idx: u32,
-    sym_idx: u32,
-}
-
-/// Coordinates symbol tracking across both index spaces (object and symbol).
-/// This enables proper REFSXP emission for symbols that appear in both TAG and non-TAG positions.
-struct SymbolTracker {
-    /// Map from Shared(Symbol) Arc pointer → (object_idx, symbol_idx)
-    /// Preferred path when Shared wrapper is available
-    pointer_symbols: HashMap<usize, SymbolIndices>,
-
-    /// Map from symbol value (string) → (object_idx, symbol_idx)
-    /// Fallback for plain Symbol (non-Shared) to enable REFSXP reuse
-    value_symbols: HashMap<Arc<str>, SymbolIndices>,
-}
+/// Kept as a parameter of the write functions; all symbol state now lives in
+/// `RefTable::symbol_refs`.
+struct SymbolTracker;
 
 impl SymbolTracker {
     fn new() -> Self {
-        Self {
-            pointer_symbols: HashMap::new(),
-            value_symbols: HashMap::new(),
-        }
-    }
-
-    /// Check if a symbol was already written (pointer-based first, then value-based)
-    fn lookup(&self, ptr_opt: Option<usize>, name: &str) -> Option<SymbolIndices> {
-        // Try pointer-based lookup first (more precise)
-        if let Some(ptr) = ptr_opt {
-            if let Some(indices) = self.pointer_symbols.get(&ptr) {
-                return Some(*indices);
-            }
-        }
-        // Fall back to value-based lookup for plain Symbols
-        self.value_symbols.get(name).copied()
-    }
-
-    /// Register a newly written symbol
-    ///
-    /// Policy: Value map is ALWAYS populated, even when pointer is present.
-    /// This enables REFSXP reuse across:
-    /// - Plain Symbol instances (no Shared wrapper) via value lookup
-    /// - Shared(Symbol) instances via pointer lookup (preferred) or value fallback
-    ///
-    /// Rationale for dual registration:
-    /// R symbols are semantically interned by name - Symbol("x") from one Arc instance
-    /// is identical to Symbol("x") from another. Value-based tracking ensures correctness
-    /// even when Arc pointer identity is unavailable (plain Symbol in Language.function,
-    /// TAG without Shared wrapper). This is INTENTIONAL, not a bug.
-    ///
-    /// Pointer tracking is preferred when available for precision, but value fallback
-    /// ensures we never miss REFSXP opportunities.
-    fn register(&mut self, ptr_opt: Option<usize>, name: Arc<str>, indices: SymbolIndices) {
-        if let Some(ptr) = ptr_opt {
-            // Shared(Symbol) - register by pointer (preferred path)
-            self.pointer_symbols.insert(ptr, indices);
-
-            // Debug assertion: pointer and value mappings must agree
-            // If value map already has this name, indices should match
-            debug_assert!(
-                self.value_symbols.get(&name).is_none_or(|v| v == &indices),
-                "Pointer and value mappings disagree for symbol '{}': ptr={:?}, value={:?}",
-                name,
-                Some(indices),
-                self.value_symbols.get(&name)
-            );
-        }
-
-        // Always register by value to enable REFSXP reuse for plain Symbols
-        // (Language function, TAG without Shared wrapper, etc.)
-        self.value_symbols.insert(name, indices);
+        SymbolTracker
     }
 }
 
-/// Atomically register a symbol in both index spaces
-///
-/// This is the ONLY function that should allocate indices for symbols.
-/// Returns: (object_idx, symbol_idx) for the written symbol
-///
-/// CRITICAL: Never manipulate next_index or table entries directly elsewhere!
-/// - Pointer path: MUST use `register_object_ptr()` (no direct next_index manipulation)
-/// - Value-only path: This function is the SOLE exception for direct next_index access
-///
-/// Policy: Always allocates BOTH indices when writing SYMSXP, even for TAG-only symbols.
-/// Rationale: Parser assigns both indices to SYMSXP (ref_table + symbol_table), so writer
-/// must mirror this. If we deferred object_idx for TAG-only symbols, we'd create index
-/// misalignment when those symbols later appear in non-TAG positions.
-fn register_symbol_atomic(
-    name: Arc<str>,
-    ptr_opt: Option<usize>,
-    ref_table: &mut RefTable,
-    symbol_tracker: &mut SymbolTracker,
-) -> SymbolIndices {
-    // Allocate symbol index via RefTable's check_symbol method
-    // API behavior: registers if not found, returns None for first write, Some(idx) for reuse
-    let symbol_idx = match ref_table.check_symbol(name.as_ref()) {
-        Some(existing_idx) => existing_idx,
-        None => {
-            // Just registered - retrieve the index that was assigned
-            // check_symbol has side effect of inserting into symbol_refs
-            ref_table
-                .symbol_refs
-                .get(name.as_ref())
-                .copied()
-                .expect("check_symbol just registered this symbol")
-        }
-    };
-
-    // Allocate object index
-    // Two paths: pointer-based (Shared wrapper) vs value-only (plain Symbol)
-    let object_idx = if let Some(ptr) = ptr_opt {
-        // POINTER PATH: Use RefTable's existing registration method
-        // This is the ONLY allowed way to allocate object indices for pointers
-        ref_table.register_object_ptr(ptr)
-    } else {
-        // VALUE-ONLY PATH: Allocate object index without pointer
-        // This is the ONLY place outside register_object_ptr that may touch next_index
-        // Enables REFSXP reuse by value for plain Symbol (Language function, TAG without Shared)
-        //
-        // IMPORTANT: We allocate an index but don't insert into object_refs (no pointer).
-        // SymbolTracker will track this mapping. When REFSXP(object_idx) is emitted,
-        // parser will assign this index to the symbol in ref_table.
-        let idx = ref_table.next_index;
-        ref_table.next_index += 1;
-        idx
-    };
-
-    // Record in SymbolTracker for future lookups
-    // This is the canonical mapping for REFSXP emission
-    let indices = SymbolIndices {
-        obj_idx: object_idx,
-        sym_idx: symbol_idx,
-    };
-    symbol_tracker.register(ptr_opt, name.clone(), indices);
-
-    // Debug assertion: both indices must be valid
-    debug_assert!(symbol_idx < ref_table.next_symbol_index);
-    debug_assert!(object_idx < ref_table.next_index);
-
-    indices
-}
-
-/// Write a symbol with full tracking support
-///
-/// Returns: (object_idx, symbol_idx) for the written symbol
+/// Write a symbol: a REFSXP if a symbol of this name was written before,
+/// otherwise a SYMSXP, which takes the next reference index.
 fn write_symbol_with_tracking<W: Write>(
     writer: &mut W,
     name: Arc<str>,
-    shared_ptr: Option<usize>, // Arc pointer if from Shared(Symbol)
+    _shared_ptr: Option<usize>,
     context: SymbolContext,
     ref_table: &mut RefTable,
-    symbol_tracker: &mut SymbolTracker,
-) -> Result<SymbolIndices> {
-    // Check if this symbol was already written
-    if let Some(indices) = symbol_tracker.lookup(shared_ptr, name.as_ref()) {
-        // Already written - emit a REFSXP. R's serialization format uses a
-        // single reference table for all tracked objects (symbols,
-        // environments, namespaces, ...), so the object index is used in every
-        // context, including TAG positions. Emitting a symbol-only index here
-        // would desynchronize readers whenever a non-symbol tracked object
-        // (e.g. an environment) was written before the symbol.
-        let refsxp_idx = indices.obj_idx;
-
-        // Debug logging
+    _symbol_tracker: &mut SymbolTracker,
+) -> Result<u32> {
+    if let Some(&idx) = ref_table.symbol_refs.get(&name) {
         if std::env::var("RDS_DEBUG_SYMBOL").is_ok() {
-            debug_log!(
-                "[SYMBOL] REFSXP '{}' ptr={:?} obj={} sym={} ctx={:?} emit_idx={}",
-                name,
-                shared_ptr.map(|p| format!("{:#x}", p)),
-                indices.obj_idx,
-                indices.sym_idx,
-                context,
-                refsxp_idx
-            );
+            debug_log!("[SYMBOL] REFSXP '{}' idx={} ctx={:?}", name, idx, context);
         }
-
-        write_refsxp(writer, refsxp_idx)?;
-        return Ok(indices);
+        write_refsxp(writer, idx)?;
+        return Ok(idx);
     }
 
-    // First time writing this symbol - write SYMSXP
     write_flags(writer, SYMSXP, false, false, false)?;
     write_charsxp(writer, Some(name.as_ref()))?;
-
-    // Atomically register in both index spaces - NO manual next_index manipulation!
-    let indices = register_symbol_atomic(name.clone(), shared_ptr, ref_table, symbol_tracker);
-
-    // Debug logging
+    let idx = ref_table.allocate();
     if std::env::var("RDS_DEBUG_SYMBOL").is_ok() {
-        debug_log!(
-            "[SYMBOL] SYMSXP '{}' ptr={:?} obj={} sym={} ctx={:?}",
-            name,
-            shared_ptr.map(|p| format!("{:#x}", p)),
-            indices.obj_idx,
-            indices.sym_idx,
-            context
-        );
+        debug_log!("[SYMBOL] SYMSXP '{}' idx={} ctx={:?}", name, idx, context);
     }
-
-    // Debug assertion: verify registration
-    debug_assert!(
-        symbol_tracker.lookup(shared_ptr, name.as_ref()).is_some(),
-        "Symbol '{}' not properly registered after writing SYMSXP",
-        name
-    );
-
-    Ok(indices)
+    ref_table.symbol_refs.insert(name, idx);
+    Ok(idx)
 }
 
 /// Extract symbol name and Shared pointer (if any) from an object.
@@ -419,44 +233,14 @@ fn symbol_name_and_ptr(obj: &RObject) -> Option<(Arc<str>, Option<usize>)> {
     }
 }
 
-/// Compute a stable key for reference-tracking an object.
-///
-/// NOTE ON PLAIN (non-Shared) SYMBOLS: these are intentionally NOT given a key
-/// here. `write_symbol_with_tracking` / `register_symbol_atomic` are the sole
-/// owners of index allocation for plain symbols, and they dedup by symbol name
-/// (matching R's name-based symbol identity). If we also reserved an index in
-/// this function using the object's transient address (a Vec-slot or
-/// stack-frame address that never recurs across occurrences of "the same"
-/// symbol), we would burn one extra reference index per first-written plain
-/// symbol -- the reservation is registered but never reused via REFSXP, so
-/// every later tracked object's index would end up shifted by one relative to
-/// what a conforming reader (including R itself) assigns.
-///
-/// Plain (non-Shared) `Environment`/`Namespace` values do not have this
-/// problem: their own write functions (`write_environment`, `write_namespace`)
-/// never allocate an index themselves, so the address-based key reserved here
-/// remains their only allocation and is safe to keep.
-fn ref_key(obj: &RObject) -> Option<usize> {
+/// Whether an object is serialized as an ENVSXP (and so takes a reference
+/// index when written).
+fn is_environment(obj: &RObject) -> bool {
     match obj {
-        RObject::Shared(inner) => {
-            let guard = inner.read().unwrap();
-            if matches!(
-                &*guard,
-                RObject::Symbol(_)
-                    | RObject::Environment { .. }
-                    | RObject::Namespace(_)
-                    | RObject::PackageEnv(_)
-            ) {
-                Some(Arc::as_ptr(inner) as usize)
-            } else {
-                None
-            }
-        }
-        RObject::Symbol(_) => None,
-        RObject::Environment { .. } | RObject::Namespace(_) | RObject::PackageEnv(_) => {
-            Some(obj as *const RObject as usize)
-        }
-        _ => None,
+        RObject::Environment { .. } => true,
+        RObject::WithAttributes { object, .. } => matches!(**object, RObject::Environment { .. }),
+        RObject::S3Object(data) => matches!(*data.base, RObject::Environment { .. }),
+        _ => false,
     }
 }
 
@@ -578,6 +362,18 @@ fn write_object_inner<W: Write>(
     allow_ref_tracking: bool,
     shared_info: Option<SharedInfo>,
 ) -> Result<()> {
+    // A `Shared` environment seen before is a back-reference. Check this
+    // before the cycle guard: an environment reachable from its own frame
+    // (a closure defined in it, say) must become a REFSXP, as R writes it,
+    // not be cut off.
+    if let RObject::Shared(inner) = obj {
+        let ptr = Arc::as_ptr(inner) as usize;
+        if let Some(&idx) = ref_table.env_refs.get(&ptr) {
+            write_refsxp(writer, idx)?;
+            return Ok(());
+        }
+    }
+
     let _depth_guard = WriteDepthGuard::new(obj);
     let _stack_guard = match WriteStackGuard::new(obj) {
         Some(guard) => guard,
@@ -591,243 +387,36 @@ fn write_object_inner<W: Write>(
             return write_null(writer);
         }
     };
-    // Note: Call tracking and depth guards removed for thread safety
 
-    // Track referenceable objects (including Shared) to avoid infinite recursion and emit REFSXP.
-    let mut current_ref_idx: Option<u32> = None;
-    if allow_ref_tracking {
-        if let RObject::Shared(inner) = obj {
-            let guard = inner.read().unwrap();
-            let inner_is_ref = matches!(
-                &*guard,
-                RObject::Symbol(_)
-                    | RObject::Environment { .. }
-                    | RObject::Namespace(_)
-                    | RObject::PackageEnv(_)
-            );
-            drop(guard);
-            if !inner_is_ref || !allow_ref_tracking {
-                let shared_info = SharedInfo {
-                    arc_ptr: Arc::as_ptr(inner) as usize,
-                };
-                let guard = inner.read().unwrap();
-                return write_object_inner(
-                    writer,
-                    &guard,
-                    ref_table,
-                    symbol_tracker,
-                    symbol_context,
-                    false,
-                    Some(shared_info),
-                );
-            }
+    // `Shared` marks an object the parser saw more than once. Symbols and
+    // namespaces are deduplicated by name further down, so only environments
+    // need their identity recorded here; everything else is written as its
+    // inner value.
+    if let RObject::Shared(inner) = obj {
+        let guard = inner.read().unwrap();
+        let shared_info = Some(SharedInfo {
+            arc_ptr: Arc::as_ptr(inner) as usize,
+        });
+        let index_allocated = is_environment(&guard);
+        if index_allocated {
+            let idx = ref_table.allocate();
+            ref_table.env_refs.insert(Arc::as_ptr(inner) as usize, idx);
         }
-
-        if let Some(ptr) = ref_key(obj) {
-            // Detect recursion cycles in the current write call stack.
-            let in_stack = false; // Cycle detection via ref_table
-            if in_stack {
-                // Object is currently being written (self-reference/cycle).
-                // We CANNOT emit REFSXP because the object isn't fully defined yet,
-                // and the parser would stack overflow trying to resolve it.
-                // Instead, write NULL to break the cycle.
-                if std::env::var("RDS_DEBUG").is_ok() {
-                    debug_log!(
-                        "[WRITE] Cycle detected for key={:p}, writing NULL to break cycle",
-                        ptr as *const ()
-                    );
-                }
-                if std::env::var("RDS_DEBUG_CLOSURE").is_ok() {
-                    debug_log!(
-                        "[WRITE_DBG] cycle hit type={:?} key={:p}, writing NULL",
-                        mem::discriminant(obj),
-                        ptr as *const ()
-                    );
-                }
-                return write_null(writer);
-            }
-
-            // Already written? emit REFSXP.
-            if let Some(idx) = ref_table.check_object_ptr(ptr) {
-                if let RObject::Shared(inner) = obj {
-                    let guard = inner.read().unwrap();
-                    let shared_symbol = match &*guard {
-                        RObject::Symbol(name) => Some(name.clone()),
-                        _ => None,
-                    };
-                    drop(guard);
-                    if let Some(name) = shared_symbol {
-                        // Shared(Symbol) references must respect symbol context.
-                        // Bypass raw REFSXP emission so we can use symbol-table indices when needed.
-                        let shared_ptr = Some(Arc::as_ptr(inner) as usize);
-                        write_symbol_with_tracking(
-                            writer,
-                            name,
-                            shared_ptr,
-                            symbol_context,
-                            ref_table,
-                            symbol_tracker,
-                        )?;
-                        return Ok(());
-                    }
-                }
-                if std::env::var("RDS_DEBUG").is_ok() {
-                    debug_log!("[WRITE] REFSXP emit idx={} key={:p}", idx, ptr as *const ());
-                }
-                if std::env::var("RDS_DEBUG_REFSXP").is_ok() {
-                    debug_log!(
-                        "[WRITE_REFSXP] idx={} type={} ctx={:?}",
-                        idx,
-                        obj.variant_name(),
-                        symbol_context
-                    );
-                }
-                if std::env::var("RDS_DEBUG_CLOSURE").is_ok() {
-                    debug_log!(
-                        "[WRITE_DBG] reuse type={:?} key={:p} discr={:?}",
-                        mem::discriminant(obj),
-                        ptr as *const (),
-                        obj.variant_name()
-                    );
-                }
-                if std::env::var("RDS_DEBUG_WITHATTR").is_ok()
-                    && matches!(obj, RObject::WithAttributes { .. })
-                {
-                    debug_log!(
-                        "[WITHATTR] REFSXP idx={} ptr={:p} type={}",
-                        idx,
-                        ptr as *const (),
-                        obj.variant_name()
-                    );
-                }
-                write_refsxp(writer, idx)?;
-                return Ok(());
-            }
-
-            // First time: reserve index and descend.
-            let idx = ref_table.register_object_ptr(ptr);
-            current_ref_idx = Some(idx);
-            if std::env::var("RDS_DEBUG").is_ok() {
-                debug_log!(
-                    "[WRITE] DEFINE idx={} key={:p} type={:?}",
-                    idx,
-                    ptr as *const (),
-                    mem::discriminant(obj)
-                );
-            }
-            if std::env::var("RDS_DEBUG_CLOSURE").is_ok() {
-                debug_log!(
-                    "[WRITE_DBG] define idx={} key={:p} discr={:?}",
-                    idx,
-                    ptr as *const (),
-                    obj.variant_name()
-                );
-            }
-            if std::env::var("RDS_DEBUG_WITHATTR").is_ok()
-                && matches!(obj, RObject::WithAttributes { .. })
-            {
-                debug_log!(
-                    "[WITHATTR] DEFINE idx={} ptr={:p} type={}",
-                    idx,
-                    ptr as *const (),
-                    obj.variant_name()
-                );
-            }
-
-            // Stack guard for cycle detection removed (ref_table handles this)
-
-            // For Shared, we've registered the Shared wrapper's Arc pointer.
-            // Now write the inner object WITHOUT giving it its own index (skip ref tracking for immediate inner),
-            // but WITH ref tracking for nested contents.
-            // This avoids double-tracking the immediate inner object while still allowing
-            // nested objects to be tracked properly.
-            if let RObject::Shared(inner) = obj {
-                // Extract Arc pointer for identity tracking
-                let shared_info = SharedInfo {
-                    arc_ptr: Arc::as_ptr(inner) as usize,
-                };
-
-                if std::env::var("RDS_DEBUG").is_ok() {
-                    debug_log!("[WRITE] Unwrapping Shared at idx={}, arc_ptr={:p}, skipping inner's own tracking", idx, Arc::as_ptr(inner));
-                }
-                let guard = inner.read().unwrap();
-
-                if std::env::var("RDS_DEBUG_SYMBOL").is_ok() {
-                    debug_log!(
-                        "[SHARED] Unwrapping Shared at idx={} inner_type={:?}",
-                        idx,
-                        std::mem::discriminant(&*guard)
-                    );
-                    if let RObject::Symbol(name) = &*guard {
-                        debug_log!("[SHARED] Inner is Symbol('{}')", name);
-                    }
-                }
-
-                // Write the inner object WITHOUT ref tracking for the inner object itself,
-                // but WITH SharedInfo propagated for symbol tracking.
-                // CRITICAL: Symbol tracking is orthogonal to allow_ref_tracking.
-                // Even when allow_ref_tracking=false (for the Shared wrapper),
-                // symbol registration MUST still occur for the inner Symbol.
-                // The SharedInfo propagation ensures this.
-                return write_object_inner(
-                    writer,
-                    &guard,
-                    ref_table,
-                    symbol_tracker,
-                    symbol_context,
-                    false,
-                    Some(shared_info),
-                );
-            }
-
-            // fallthrough to write body with tracking already registered
-        }
+        return write_object_inner(
+            writer,
+            &guard,
+            ref_table,
+            symbol_tracker,
+            symbol_context,
+            !index_allocated,
+            shared_info,
+        );
     }
 
-    // If tracking is disabled (because a Shared wrapper already assigned a ref) and we see another
-    // Shared, we need to handle it with tracking enabled so it gets properly registered.
-    if !allow_ref_tracking {
-        if let RObject::Shared(_) = obj {
-            let inner = match obj {
-                RObject::Shared(inner) => inner,
-                _ => unreachable!(),
-            };
-            let guard = inner.read().unwrap();
-            let inner_is_ref = matches!(
-                &*guard,
-                RObject::Symbol(_)
-                    | RObject::Environment { .. }
-                    | RObject::Namespace(_)
-                    | RObject::PackageEnv(_)
-            );
-            drop(guard);
-            if inner_is_ref {
-                // Re-enable tracking for reference types.
-                return write_object_inner(
-                    writer,
-                    obj,
-                    ref_table,
-                    symbol_tracker,
-                    symbol_context,
-                    true,
-                    None,
-                );
-            }
-            // Non-reference Shared: keep tracking disabled and unwrap.
-            let shared_info = SharedInfo {
-                arc_ptr: Arc::as_ptr(inner) as usize,
-            };
-            let guard = inner.read().unwrap();
-            return write_object_inner(
-                writer,
-                &guard,
-                ref_table,
-                symbol_tracker,
-                symbol_context,
-                false,
-                Some(shared_info),
-            );
-        }
+    // An environment takes the next reference index when written, unless a
+    // `Shared` wrapper already allocated it (`allow_ref_tracking == false`).
+    if allow_ref_tracking && is_environment(obj) {
+        ref_table.allocate();
     }
 
     match obj {
@@ -965,8 +554,8 @@ fn write_object_inner<W: Write>(
             symbol_tracker,
             symbol_context,
         ),
-        RObject::Namespace(names) => write_namespace(writer, names, ref_table, current_ref_idx),
-        RObject::PackageEnv(names) => write_package_env(writer, names, ref_table, current_ref_idx),
+        RObject::Namespace(names) => write_namespace(writer, names, ref_table),
+        RObject::PackageEnv(names) => write_package_env(writer, names, ref_table),
         RObject::GlobalEnv => write_global_env(writer),
         RObject::BaseEnv => write_base_env(writer),
         RObject::EmptyEnv => write_empty_env(writer),
@@ -1033,16 +622,8 @@ fn write_namespace<W: Write>(
     writer: &mut W,
     names: &[Arc<str>],
     ref_table: &mut RefTable,
-    reserved_idx: Option<u32>,
 ) -> Result<()> {
-    write_string_vec_env(
-        writer,
-        names,
-        NAMESPACESXP_SERIAL,
-        "ns",
-        ref_table,
-        reserved_idx,
-    )
+    write_string_vec_env(writer, names, NAMESPACESXP_SERIAL, "ns", ref_table)
 }
 
 /// Write a package environment (PACKAGESXP): same OutStringVec wire shape as
@@ -1051,9 +632,8 @@ fn write_package_env<W: Write>(
     writer: &mut W,
     names: &[Arc<str>],
     ref_table: &mut RefTable,
-    reserved_idx: Option<u32>,
 ) -> Result<()> {
-    write_string_vec_env(writer, names, PACKAGESXP, "pkg", ref_table, reserved_idx)
+    write_string_vec_env(writer, names, PACKAGESXP, "pkg", ref_table)
 }
 
 fn write_string_vec_env<W: Write>(
@@ -1062,33 +642,19 @@ fn write_string_vec_env<W: Write>(
     wire_type: u32,
     kind: &str,
     ref_table: &mut RefTable,
-    reserved_idx: Option<u32>,
 ) -> Result<()> {
-    // Check if this namespace/package env was already written
+    // A namespace / package environment written before is a back-reference.
     if let Some(ref_idx) = ref_table.check_namespace(kind, names) {
-        // Write a reference to the previous occurrence
         write_refsxp(writer, ref_idx)?;
         return Ok(());
     }
 
-    // First occurrence - write the full namespace
-    // Use NAMESPACESXP_SERIAL (249) not NAMESPACESXP (123) for serialization
-    // Align the reference index with any reserved object slot (from ref tracking).
-    let _idx = if let Some(idx) = reserved_idx {
-        // Ensure the namespace_refs map records the existing index without bumping next_index again.
-        ref_table
-            .namespace_refs
-            .insert(RefTable::namespace_key(kind, names), idx);
-        idx
-    } else {
-        // No reserved index; allocate a new one.
-        let idx = ref_table.next_index;
-        ref_table.next_index += 1;
-        ref_table
-            .namespace_refs
-            .insert(RefTable::namespace_key(kind, names), idx);
-        idx
-    };
+    // First occurrence: it takes the next reference index. Uses
+    // NAMESPACESXP_SERIAL (249), not NAMESPACESXP (123).
+    let idx = ref_table.allocate();
+    ref_table
+        .namespace_refs
+        .insert(RefTable::namespace_key(kind, names), idx);
 
     write_flags(writer, wire_type, false, false, false)?;
 
@@ -1494,7 +1060,7 @@ fn write_pairlist_internal<W: Write>(
                     i,
                     tag,
                     ref_table.next_index,
-                    ref_table.next_symbol_index
+                    ref_table.next_index
                 );
             }
 
@@ -1524,7 +1090,7 @@ fn write_pairlist_internal<W: Write>(
                     i,
                     tag,
                     ref_table.next_index,
-                    ref_table.next_symbol_index
+                    ref_table.next_index
                 );
             }
         }
@@ -1536,7 +1102,7 @@ fn write_pairlist_internal<W: Write>(
                 i,
                 element.value.variant_name(),
                 ref_table.next_index,
-                ref_table.next_symbol_index
+                ref_table.next_index
             );
         }
 
@@ -1590,7 +1156,7 @@ fn write_pairlist_internal<W: Write>(
                 i,
                 element.value.variant_name(),
                 ref_table.next_index,
-                ref_table.next_symbol_index
+                ref_table.next_index
             );
         }
 
@@ -1671,26 +1237,6 @@ fn write_pairlist_with_attrs<W: Write>(
         Some(attributes),
         is_object,
     )
-}
-
-// Deprecated: Old symbol writing function replaced by write_symbol_with_tracking
-// Kept for reference but no longer used
-#[allow(dead_code)]
-fn write_symbol_with_ref<W: Write>(
-    writer: &mut W,
-    name: &str,
-    ref_table: &mut RefTable,
-) -> Result<()> {
-    // Check if this symbol was already written
-    if let Some(ref_idx) = ref_table.check_symbol(name) {
-        // Write a reference to the previous occurrence
-        write_refsxp(writer, ref_idx)?;
-    } else {
-        // Write the symbol for the first time
-        write_flags(writer, SYMSXP, false, false, false)?;
-        write_charsxp(writer, Some(name))?;
-    }
-    Ok(())
 }
 
 /// Write a closure (CLOSXP).
@@ -2033,17 +1579,18 @@ fn write_dataframe<W: Write>(
         write_object_with_context(writer, col, ref_table, symbol_tracker, symbol_context)?;
     }
 
-    // Write attributes (names, row.names, class)
+    // Write attributes in the order `data.frame()` creates them:
+    // names, class, row.names.
     let mut attrs = Attributes::new();
     attrs.insert(
         Arc::from("names"),
         RObject::Character(crate::types::wrap_some(&column_names).into()),
     );
-    attrs.insert(Arc::from("row.names"), row_names_attribute(row_names));
     attrs.insert(
         Arc::from("class"),
         RObject::Character(vec![Some(Arc::from("data.frame"))].into()),
     );
+    attrs.insert(Arc::from("row.names"), row_names_attribute(row_names));
 
     write_attributes(writer, &attrs, ref_table, symbol_tracker, symbol_context)?;
 
@@ -2200,12 +1747,14 @@ fn build_s4_attributes(
         attributes: class_attrs,
     };
 
-    attrs.insert(Arc::from("class"), class_with_package);
-
-    // Add all slots as attributes
+    // Add all slots as attributes, then the class. R's `new()` builds the
+    // attribute list from the class prototype (slots in definition order) and
+    // sets `class` last, so this layout reproduces R's own serialization.
     for (name, value) in slots {
         attrs.insert(name.clone(), value.clone());
     }
+
+    attrs.insert(Arc::from("class"), class_with_package);
 
     attrs
 }
@@ -2412,7 +1961,9 @@ fn write_object_with_attributes<W: Write>(
             frame,
             hashtab,
         } => {
-            write_flags_with_object(writer, ENVSXP, false, false, false, is_s3_object)?;
+            // R writes ENVSXP as a bare type word: no OBJECT/HAS_ATTR bits.
+            // The reader re-derives OBJECT from the class attribute.
+            write_flags(writer, ENVSXP, false, false, false)?;
             writer.write_i32::<BigEndian>(0)?;
             write_object_with_context(
                 writer,
@@ -2526,27 +2077,14 @@ fn write_attributes<W: Write>(
     // Convert to pairlist elements
     let mut elements = Vec::new();
 
-    // Check if this is a data.frame - they require specific attribute order
-    let is_dataframe = attributes.attrs.iter().any(|(k, v)| {
-        k.as_ref() == "class"
-            && matches!(**v, RObject::Character(ref vec) if vec.iter().any(|s| s.as_deref() == Some("data.frame")))
-    });
-
-    // Check if this is an S4 object - they should preserve slot order
+    // Preserve insertion order. Readers keep attributes in stream order, so
+    // this reproduces the source file's layout on a read-then-write round
+    // trip (R itself never reorders attributes when serializing).
     let is_s4_object = attributes
         .attrs
         .iter()
         .any(|(k, v)| k.as_ref() == "class" && matches!(**v, RObject::WithAttributes { .. }));
-
-    let attrs_iter: Vec<_> = if is_dataframe || is_s4_object {
-        // For data.frames and S4 objects, preserve insertion order
-        attributes.attrs.iter().collect()
-    } else {
-        // For other objects, sort keys for consistent output
-        let mut sorted_attrs: Vec<_> = attributes.attrs.iter().collect();
-        sorted_attrs.sort_by_key(|(k, _)| k.as_ref());
-        sorted_attrs
-    };
+    let attrs_iter: Vec<_> = attributes.attrs.iter().collect();
 
     let debug_attrs = std::env::var("RDS_DEBUG_ATTRS").is_ok();
     if debug_attrs {
@@ -2564,7 +2102,7 @@ fn write_attributes<W: Write>(
                 key,
                 value.variant_name(),
                 ref_table.next_index,
-                ref_table.next_symbol_index
+                ref_table.next_index
             );
         }
         elements.push(PairlistElement {

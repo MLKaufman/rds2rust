@@ -7,6 +7,16 @@ A pure Rust library for reading and writing R's RDS (R Data Serialization) files
 [![Documentation](https://docs.rs/rds2rust/badge.svg)](https://docs.rs/rds2rust)
 [![License](https://img.shields.io/crates/l/rds2rust.svg)](LICENSE)
 
+> **Fork.** This is the [MLKaufman/rds2rust](https://github.com/MLKaufman/rds2rust) fork of
+> [andrewwbutler/rds2rust](https://github.com/andrewwbutler/rds2rust). It tracks upstream and adds
+> round-trip fixes; see [FORK.md](FORK.md) for what it changes, how versions are tagged and how
+> upstream changes are merged in. The crates.io badges and the `rds2rust = "0.3"` install line
+> below refer to upstream; to use the fork, depend on a fork tag:
+>
+> ```toml
+> rds2rust = { git = "https://github.com/MLKaufman/rds2rust", tag = "v0.3.1-fork.1" }
+> ```
+
 ## Important note
 
 This codebase originated from a couple of goals: 
