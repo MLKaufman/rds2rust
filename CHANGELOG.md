@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1+fork.1] - 2026-12-20
+
+First release of the [MLKaufman/rds2rust](https://github.com/MLKaufman/rds2rust)
+fork, based on upstream 0.3.1 (see [FORK.md](FORK.md)).
+
 Round-trip fidelity. A read-then-write round trip of real Seurat v5 and
 SingleCellExperiment objects now loads in R as `identical()` to the input
 (and SingleCellExperiment files come back byte-identical); before, S4 objects
